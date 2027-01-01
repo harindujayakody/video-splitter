@@ -164,20 +164,6 @@ def select_video(videos: list[Path]) -> Path:
         console.print("[red]Please enter a valid number.[/red]")
 
 
-def choose_encode_mode() -> str:
-    """Fast stream copy is the default: splitting then costs seconds, not a
-    full re-encode. Re-encoding (H.264 CRF 18) is opt-in, for when exact
-    frame-accurate cuts or a normalised output codec are needed."""
-    console.print(Panel.fit(
-        "[bold]How should clips be written?[/bold]\n\n"
-        "[cyan]1[/cyan]  Fast stream copy (default) — no re-encode, original quality, splits at keyframes\n"
-        "[cyan]2[/cyan]  Re-encode H.264 CRF 18 — frame-accurate cuts, slower, slight quality loss",
-        title="Encode Mode", border_style="cyan",
-    ))
-    choice = Prompt.ask("Choose", choices=["1", "2"], default="1")
-    return "copy" if choice == "1" else "reencode"
-
-
 def choose_mode() -> str:
     console.print(Panel.fit(
         "[bold]How do you want to split the video?[/bold]\n\n"
@@ -187,6 +173,17 @@ def choose_mode() -> str:
     ))
     choice = Prompt.ask("Choose", choices=["1", "2"], default="1")
     return "duration" if choice == "1" else "parts"
+
+
+def choose_processing_method() -> str:
+    console.print(Panel.fit(
+        "[bold]Select processing method:[/bold]\n\n"
+        "[cyan]1[/cyan]  [bold]Stream Copy (Fast & Lossless)[/bold] — Near-instant, keyframe cuts, no re-encoding\n"
+        "[cyan]2[/cyan]  [bold]Re-encode (Slow & Exact)[/bold] — Frame-accurate cuts, re-encodes to H.264 + AAC MP4",
+        title="Processing Method", border_style="cyan",
+    ))
+    choice = Prompt.ask("Choose method", choices=["1", "2"], default="1")
+    return "copy" if choice == "1" else "reencode"
 
 
 def get_split_plan(total_duration: float, mode: str) -> tuple[float, int]:
@@ -246,12 +243,69 @@ def source_info_panel(video: Path, info: dict) -> Panel:
     return Panel(table, title="Source Media", border_style="cyan")
 
 
-def split_video(video: Path, total_duration: float, clip_duration: float, parts: int, output_dir: Path, encode_mode: str = "copy", overwrite: bool = False) -> None:
-    """Split video while parsing FFmpeg -progress output for realtime stats."""
+def build_ffmpeg_cmd(
+    video: Path,
+    start: float,
+    duration: float,
+    output_file: Path,
+    method: str = "copy",
+    overwrite: bool = False,
+) -> list[str]:
+    overwrite_flag = "-y" if overwrite else "-n"
+    if method == "copy":
+        return [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", overwrite_flag,
+            "-stats_period", "0.5", "-progress", "pipe:1", "-nostats",
+            "-ss", f"{start:.6f}", "-i", str(video), "-t", f"{duration:.6f}",
+            "-map", "0:v:0?", "-map", "0:a:0?", "-map_metadata", "0",
+            "-c", "copy",
+            str(output_file),
+        ]
+    return [
+        "ffmpeg", "-hide_banner", "-loglevel", "error", overwrite_flag,
+        "-stats_period", "0.5", "-progress", "pipe:1", "-nostats",
+        "-ss", f"{start:.6f}", "-i", str(video), "-t", f"{duration:.6f}",
+        "-map", "0:v:0?", "-map", "0:a:0?", "-map_metadata", "0",
+        "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+        "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+        str(output_file),
+    ]
+
+
+def split_video(
+    video: Path,
+    total_duration: float,
+    clip_duration: float,
+    parts: int,
+    output_dir: Path,
+    method: str = "copy",
+    overwrite: bool = False,
+) -> Optional[int]:
+    """Return the number of clips created, or None if cancelled."""
     stem = video.stem
     digits = max(2, len(str(parts)))
     started_at = time.monotonic()
     completed_output_bytes = 0
+    ext = video.suffix if method == "copy" else ".mp4"
+
+    # Pre-check for existing output files to avoid silent accidental overwrites
+    existing_files = [
+        output_dir / f"{stem}_part_{i + 1:0{digits}d}{ext}"
+        for i in range(parts)
+        if (output_dir / f"{stem}_part_{i + 1:0{digits}d}{ext}").exists()
+    ]
+    if existing_files and not overwrite:
+        console.print(Panel(
+            f"[yellow]Warning: {len(existing_files)} output file(s) already exist in:[/yellow]\n{output_dir}\n\n"
+            f"[dim]Example: {existing_files[0].name}[/dim]",
+            title="Existing Files Detected", border_style="yellow",
+        ))
+        if not Confirm.ask("Do you want to overwrite existing files?", default=False):
+            console.print("[yellow]Splitting cancelled to prevent overwriting existing files.[/yellow]")
+            return
+        confirmed_files = set(existing_files)
+    else:
+        confirmed_files = set()
 
     progress = Progress(
         TextColumn("[bold cyan]Overall"),
@@ -275,6 +329,7 @@ def split_video(video: Path, total_duration: float, clip_duration: float, parts:
         stat_table.add_column("Metric", style="bold cyan", ratio=1)
         stat_table.add_column("Value", ratio=2)
         stat_table.add_row("Current clip", f"{clip_index} / {parts}")
+        stat_table.add_row("Method", "[green]Stream Copy (Fast)[/green]" if method == "copy" else "[yellow]Re-encode (H.264)[/yellow]")
         stat_table.add_row("Clip progress", f"{format_seconds(clip_processed)} / {format_seconds(current_duration)}")
         stat_table.add_row("Frame", stats.get("frame", "0"))
         stat_table.add_row("FPS", stats.get("fps", "0"))
@@ -291,6 +346,7 @@ def split_video(video: Path, total_duration: float, clip_duration: float, parts:
         )
         return Group(header, progress, Panel(stat_table, title="Realtime Stats", border_style="green"))
 
+    created = 0
     for i in range(parts):
         start = i * clip_duration
         remaining = total_duration - start
@@ -298,39 +354,8 @@ def split_video(video: Path, total_duration: float, clip_duration: float, parts:
             continue
 
         current_duration = min(clip_duration, remaining)
-        output_file = output_dir / f"{stem}_part_{i + 1:0{digits}d}.mp4"
-        file_overwrite = overwrite
-        if output_file.exists() and not overwrite:
-            # Never silently overwrite: ask per file, and skip on "no".
-            if not Confirm.ask(
-                f"[yellow]{output_file.name} already exists. Overwrite it?[/yellow]",
-                default=False,
-            ):
-                console.print(f"[dim]Skipped existing file: {output_file.name}[/dim]")
-                continue
-            file_overwrite = True
-        overwrite_flag = "-y" if file_overwrite else "-n"
-        if encode_mode == "copy":
-            # Fast path: stream copy. Seek before -i (keyframe seek) so no
-            # decode happens; cuts land on keyframes, quality is untouched.
-            cmd = [
-                "ffmpeg", "-hide_banner", "-loglevel", "error", overwrite_flag,
-                "-stats_period", "0.5", "-progress", "pipe:1", "-nostats",
-                "-ss", f"{start:.6f}", "-i", str(video), "-t", f"{current_duration:.6f}",
-                "-map", "0:v:0?", "-map", "0:a:0?", "-map_metadata", "0",
-                "-c", "copy", "-movflags", "+faststart",
-                str(output_file),
-            ]
-        else:
-            cmd = [
-                "ffmpeg", "-hide_banner", "-loglevel", "error", overwrite_flag,
-                "-stats_period", "0.5", "-progress", "pipe:1", "-nostats",
-                "-ss", f"{start:.6f}", "-i", str(video), "-t", f"{current_duration:.6f}",
-                "-map", "0:v:0?", "-map", "0:a:0?", "-map_metadata", "0",
-                "-c:v", "libx264", "-preset", "medium", "-crf", "18",
-                "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
-                str(output_file),
-            ]
+        output_file = output_dir / f"{stem}_part_{i + 1:0{digits}d}{ext}"
+        cmd = build_ffmpeg_cmd(video, start, current_duration, output_file, method=method, overwrite=overwrite or output_file in confirmed_files)
 
         stats = {"frame": "0", "fps": "0", "speed": "0x", "bitrate": "N/A"}
         clip_processed = 0.0
@@ -375,11 +400,13 @@ def split_video(video: Path, total_duration: float, clip_duration: float, parts:
 
         if output_file.exists():
             completed_output_bytes += output_file.stat().st_size
+            created += 1
 
     progress.update(overall_task, completed=100.0)
+    return created
 
 
-def show_plan(video: Path, total_duration: float, clip_duration: float, parts: int, output_dir: Path, encode_mode: str = "copy") -> None:
+def show_plan(video: Path, total_duration: float, clip_duration: float, parts: int, output_dir: Path, method: str = "copy") -> None:
     table = Table(box=box.ROUNDED, show_header=False, padding=(0, 1))
     table.add_column("Item", style="bold cyan")
     table.add_column("Value")
@@ -387,11 +414,12 @@ def show_plan(video: Path, total_duration: float, clip_duration: float, parts: i
     table.add_row("Video duration", format_seconds(total_duration))
     table.add_row("Parts", str(parts))
     table.add_row("Approx. clip length", format_seconds(clip_duration))
-    table.add_row(
-        "Output format",
-        "MP4 • stream copy (original codecs, no re-encode)" if encode_mode == "copy"
-        else "MP4 • H.264 video • AAC audio (re-encoded, CRF 18)",
-    )
+    if method == "copy":
+        table.add_row("Method", "[green]Stream Copy (Fast & Lossless)[/green]")
+        table.add_row("Output format", f"{video.suffix.lstrip('.').upper()} • stream copy")
+    else:
+        table.add_row("Method", "[yellow]Re-encode (Slow & Frame-Accurate)[/yellow]")
+        table.add_row("Output format", "MP4 • H.264 video • AAC audio")
     table.add_row("Output folder", str(output_dir))
     console.print()
     console.print(Panel(table, title="Split Plan", border_style="cyan"))
@@ -439,24 +467,27 @@ def main() -> None:
 
     console.print()
     console.print(source_info_panel(video, info))
-    encode_mode = choose_encode_mode()
     mode = choose_mode()
     clip_duration, parts = get_split_plan(total_duration, mode)
+    method = choose_processing_method()
     output_dir = safe_output_dir(video)
-    show_plan(video, total_duration, clip_duration, parts, output_dir, encode_mode)
+    show_plan(video, total_duration, clip_duration, parts, output_dir, method=method)
 
     if not Confirm.ask("\nStart splitting?", default=True):
         console.print("[yellow]Cancelled.[/yellow]")
         return
 
     try:
-        split_video(video, total_duration, clip_duration, parts, output_dir, encode_mode)
+        created = split_video(video, total_duration, clip_duration, parts, output_dir, method=method)
     except RuntimeError as exc:
         console.print(f"[bold red]{exc}[/bold red]")
         sys.exit(1)
 
+    if created is None:
+        return
+
     console.print(Panel.fit(
-        f"[bold green]Completed successfully![/bold green]\n\nCreated [bold]{parts}[/bold] clip(s)\nSaved to:\n[cyan]{output_dir}[/cyan]",
+        f"[bold green]Completed successfully![/bold green]\n\nCreated [bold]{created}[/bold] clip(s)\nSaved to:\n[cyan]{output_dir}[/cyan]",
         title=APP_NAME, border_style="green",
     ))
 
