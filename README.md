@@ -51,7 +51,7 @@ python --version
 
 ### 2. FFmpeg & FFprobe (System Requirement)
 
-Both `ffmpeg` and `ffprobe` must be installed and accessible in your system `PATH`.
+Both `ffmpeg` and `ffprobe` must be installed and accessible in your system `PATH`. They are external programs and are not installed by pip.
 
 #### Installation by OS:
 
@@ -134,7 +134,9 @@ python split_video_pro.py
 5. Choose processing method:
    - **1 — Stream Copy (Fast & Lossless)**: Best for speed and preservation of original quality.
    - **2 — Re-encode (Slow & Exact)**: Best for frame-perfect cut accuracy or converting to MP4.
-6. Review the split plan and confirm.
+6. Review the split plan and confirm. If output files already exist, confirm overwriting them or cancel.
+
+Stream copy preserves the source container and may start before the requested cut at a keyframe. Re-encoding produces MP4 files with H.264 and AAC. The output folder is `output/<source-name>/`.
 
 ---
 

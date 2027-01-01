@@ -280,8 +280,8 @@ def split_video(
     output_dir: Path,
     method: str = "copy",
     overwrite: bool = False,
-) -> None:
-    """Split video while parsing FFmpeg -progress output for realtime stats."""
+) -> Optional[int]:
+    """Return the number of clips created, or None if cancelled."""
     stem = video.stem
     digits = max(2, len(str(parts)))
     started_at = time.monotonic()
@@ -303,7 +303,9 @@ def split_video(
         if not Confirm.ask("Do you want to overwrite existing files?", default=False):
             console.print("[yellow]Splitting cancelled to prevent overwriting existing files.[/yellow]")
             return
-        overwrite = True
+        confirmed_files = set(existing_files)
+    else:
+        confirmed_files = set()
 
     progress = Progress(
         TextColumn("[bold cyan]Overall"),
@@ -344,6 +346,7 @@ def split_video(
         )
         return Group(header, progress, Panel(stat_table, title="Realtime Stats", border_style="green"))
 
+    created = 0
     for i in range(parts):
         start = i * clip_duration
         remaining = total_duration - start
@@ -352,7 +355,7 @@ def split_video(
 
         current_duration = min(clip_duration, remaining)
         output_file = output_dir / f"{stem}_part_{i + 1:0{digits}d}{ext}"
-        cmd = build_ffmpeg_cmd(video, start, current_duration, output_file, method=method, overwrite=overwrite)
+        cmd = build_ffmpeg_cmd(video, start, current_duration, output_file, method=method, overwrite=overwrite or output_file in confirmed_files)
 
         stats = {"frame": "0", "fps": "0", "speed": "0x", "bitrate": "N/A"}
         clip_processed = 0.0
@@ -397,8 +400,10 @@ def split_video(
 
         if output_file.exists():
             completed_output_bytes += output_file.stat().st_size
+            created += 1
 
     progress.update(overall_task, completed=100.0)
+    return created
 
 
 def show_plan(video: Path, total_duration: float, clip_duration: float, parts: int, output_dir: Path, method: str = "copy") -> None:
@@ -473,13 +478,16 @@ def main() -> None:
         return
 
     try:
-        split_video(video, total_duration, clip_duration, parts, output_dir, method=method)
+        created = split_video(video, total_duration, clip_duration, parts, output_dir, method=method)
     except RuntimeError as exc:
         console.print(f"[bold red]{exc}[/bold red]")
         sys.exit(1)
 
+    if created is None:
+        return
+
     console.print(Panel.fit(
-        f"[bold green]Completed successfully![/bold green]\n\nCreated [bold]{parts}[/bold] clip(s)\nSaved to:\n[cyan]{output_dir}[/cyan]",
+        f"[bold green]Completed successfully![/bold green]\n\nCreated [bold]{created}[/bold] clip(s)\nSaved to:\n[cyan]{output_dir}[/cyan]",
         title=APP_NAME, border_style="green",
     ))
 

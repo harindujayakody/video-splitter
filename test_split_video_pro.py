@@ -2,6 +2,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from split_video_pro import (
     format_seconds,
     format_bytes,
@@ -9,6 +10,7 @@ from split_video_pro import (
     parse_ffmpeg_time,
     build_ffmpeg_cmd,
     safe_output_dir,
+    split_video,
 )
 
 class TestSplitVideoPro(unittest.TestCase):
@@ -65,6 +67,18 @@ class TestSplitVideoPro(unittest.TestCase):
         self.assertIn("-c:a", cmd)
         self.assertIn("aac", cmd)
         self.assertIn("-n", cmd)
+
+    def test_declining_overwrite_cancels_without_running_ffmpeg(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            existing = output / "sample_part_01.mp4"
+            existing.write_bytes(b"original")
+            with patch("split_video_pro.Confirm.ask", return_value=False), \
+                 patch("split_video_pro.subprocess.Popen") as popen:
+                result = split_video(Path("sample.mp4"), 10, 5, 2, output)
+            self.assertIsNone(result)
+            popen.assert_not_called()
+            self.assertEqual(existing.read_bytes(), b"original")
 
     def test_safe_output_dir(self):
         video = Path("input/my_holiday.mov")
